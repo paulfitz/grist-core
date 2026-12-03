@@ -1,5 +1,5 @@
 /**
- * What a server does when the document it is asked about turns out to be its own.
+ * How a server reaches the one holding a document, including when that is itself.
  */
 
 import { DocStatus, DocWorkerInfo, IDocWorkerMap } from "app/server/lib/DocWorkerMap";
@@ -94,6 +94,19 @@ describe("DocWorkerUtils", function() {
       "someDoc", servers(), "tag", { selfWorkerId: here.id });
     assert.equal(info.docWorker?.id, here.id);
     assert.isEmpty(asked, "a request went out for a document this server has");
+  });
+
+  it("removes a server that cannot be reached only as the process it was", async function() {
+    let holder: DocWorkerInfo = {
+      id: "server-gone", publicUrl: "x", internalUrl: "http://127.0.0.1:1/", incarnation: "old",
+    };
+    const removed: unknown[][] = [];
+    const map = {
+      assignDocWorker: async () => ({ docMD5: null, isActive: true, docWorker: holder }),
+      removeWorker: async (...args: unknown[]) => { removed.push(args); holder = here; return 0; },
+    };
+    await getWorker(map as unknown as IDocWorkerMap, "someDoc", "/status");
+    assert.deepEqual(removed, [["server-gone", "old"]]);
   });
 
   it("asks nothing at all in single user mode", async function() {

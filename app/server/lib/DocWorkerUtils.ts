@@ -150,7 +150,8 @@ export async function getWorker(
       }
     }
     log.warn(`fetch from ${fullUrl} failed convincingly, removing that worker`);
-    await docWorkerMap.removeWorker(docStatus.docWorker.id);
+    // With the incarnation, so a newer process at the same address is left alone.
+    await docWorkerMap.removeWorker(docStatus.docWorker.id, docStatus.docWorker.incarnation);
     docStatus = undefined;
   }
 }

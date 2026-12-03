@@ -9,7 +9,6 @@ import { checkPermitKey, formatPermitKey, IPermitStore, Permit } from "app/serve
 
 import { promisifyAll } from "bluebird";
 import chunk from "lodash/chunk";
-import mapValues from "lodash/mapValues";
 import { createClient, Multi, RedisClient } from "redis";
 import Redlock from "redlock";
 import { v4 as uuidv4 } from "uuid";
@@ -32,39 +31,164 @@ const PERMIT_TTL_MSEC = 1 * 60 * 1000;  // 1 minute
 // Default doc worker group.
 const DEFAULT_GROUP = "default";
 
-// Documents cleared per round trip when retiring a worker.
+// Document hashes cleared per round trip.
 const UNLINK_BATCH = 500;
 
 // How many times to retry claiming a document before giving up.
 const ASSIGN_ATTEMPTS = 10;
 
-// Claims a document for a worker, failing if it is already claimed.
-// Keeps concurrent callers from colliding without a cluster-wide lock.
-// KEYS: doc hash, doc checksum, worker's doc set, worker contact hash.
-// ARGV: worker contact json, doc id, checksum ttl in seconds.
-export const CLAIM_SCRIPT = `
-if redis.call("EXISTS", KEYS[4]) == 0 then
-  return {-1}
+// Picks a worker from a by-load sorted set, favoring the least loaded. The caller supplies the
+// random number, since Redis seeds math.random the same way every time.
+const PICK_BY_LOAD_LUA = `
+local function pickByLoad(key, rand)
+  local workers = redis.call("ZRANGE", key, 0, -1, "WITHSCORES")
+  if #workers == 0 then return nil end
+  local weights = {}
+  local sum = 0
+  for i = 2, #workers, 2 do
+    local weight = 1 - tonumber(workers[i])
+    if weight < 0 then weight = 0 end
+    table.insert(weights, weight)
+    sum = sum + weight
+  end
+  if sum == 0 then
+    local idx = math.floor(rand * (#workers / 2)) + 1
+    return workers[(idx - 1) * 2 + 1]
+  end
+  local target = rand * sum
+  local acc = 0
+  for i = 1, #workers, 2 do
+    acc = acc + weights[(i + 1) / 2]
+    if target <= acc then return workers[i] end
+  end
+  return nil
 end
-if redis.call("EXISTS", KEYS[1]) == 1 then
-  return {0}
-end
-local checksum = redis.call("GET", KEYS[2]) or "null"
-redis.call("HSET", KEYS[1], "docWorker", ARGV[1], "isActive", "true")
-redis.call("SETEX", KEYS[2], ARGV[3], checksum)
-redis.call("SADD", KEYS[3], ARGV[2])
-return {1, checksum}
 `;
 
-// Clears a retired worker's documents, leaving any that have been assigned elsewhere.
-// KEYS: doc hashes. ARGV: worker id.
+// An assignment holds only while its worker is registered with the same incarnation, so a removed
+// or restarted worker's assignments lapse without being deleted.
+const CURRENT_LUA = `
+local function current(docKey)
+  local raw = redis.call("HGET", docKey, "docWorker")
+  if not raw then return nil end
+  local w = cjson.decode(raw)
+  local workerKey = "worker-" .. w.id
+  if redis.call("EXISTS", workerKey) == 0 then return nil end
+  local inc = redis.call("HGET", workerKey, "incarnation") or ""
+  if inc ~= (w.incarnation or "") then return nil end
+  return raw
+end
+`;
+
+// Looks up a document's worker, assigning one if there is none, atomically and with no lock.
+// KEYS: doc hash, doc checksum, doc group.
+// ARGV: doc id, preferred worker id or "", "1" to weigh by load, random number in [0, 1),
+//   checksum ttl in seconds, "1" to only read.
+// Returns {1, docWorker, isActive, checksum} if assigned, {2, ..., warnGroup} if newly assigned,
+// {0} if only reading and unassigned, {-1} if the preferred worker is unavailable, {-2} if no
+// worker is available, {-3} if the chosen worker has no contact info.
+const ASSIGN_SCRIPT = PICK_BY_LOAD_LUA + CURRENT_LUA + `
+local raw = current(KEYS[1])
+if raw then
+  return {1, raw, redis.call("HGET", KEYS[1], "isActive"), redis.call("GET", KEYS[2]) or "null"}
+end
+if ARGV[6] == "1" then return {0} end
+
+local candidate = nil
+local group = nil
+local warnGroup = ""
+if ARGV[2] ~= "" then
+  if redis.call("SISMEMBER", "workers-available", ARGV[2]) == 0 then return {-1} end
+  candidate = ARGV[2]
+else
+  group = redis.call("GET", KEYS[3]) or "default"
+  local rand = tonumber(ARGV[4])
+  if ARGV[3] == "1" then
+    candidate = pickByLoad("workers-available-by-load-" .. group, rand)
+  else
+    -- Not SRANDMEMBER, which would make the script non-deterministic before its writes.
+    local members = redis.call("SMEMBERS", "workers-available-" .. group)
+    if #members > 0 then candidate = members[math.floor(rand * #members) + 1] end
+  end
+  if not candidate then
+    warnGroup = group
+    local members = redis.call("SMEMBERS", "workers-available")
+    if #members > 0 then candidate = members[math.floor(rand * #members) + 1] end
+  end
+  if not candidate then return {-2} end
+end
+
+local fields = redis.call("HGETALL", "worker-" .. candidate)
+if #fields == 0 then
+  -- Listed as available with no registration. Drop it, so that retries look elsewhere.
+  redis.call("SREM", "workers-available", candidate)
+  if group then
+    redis.call("SREM", "workers-available-" .. group, candidate)
+    redis.call("ZREM", "workers-available-by-load-" .. group, candidate)
+  end
+  return {-3}
+end
+local info = {}
+for i = 1, #fields, 2 do info[fields[i]] = fields[i + 1] end
+local docWorker = cjson.encode(info)
+local checksum = redis.call("GET", KEYS[2]) or "null"
+redis.call("DEL", KEYS[1])
+redis.call("HSET", KEYS[1], "docWorker", docWorker, "isActive", "true")
+redis.call("SETEX", KEYS[2], ARGV[5], checksum)
+redis.call("SADD", "worker-" .. candidate .. "-docs", ARGV[1])
+return {2, docWorker, "true", checksum, warnGroup}
+`;
+
+type AssignReply = [number, string?, string?, string?, string?];
+
+// Registers a worker. A new incarnation drops the previous one's document set and returns it.
+// ARGV: worker id, incarnation or "", group or "", then hash field/value pairs.
+// Returns {previous incarnation or "", previous incarnation's docs}.
+const ADD_SCRIPT = `
+local workerKey = "worker-" .. ARGV[1]
+local previous = redis.call("HGET", workerKey, "incarnation") or ""
+local stale = {}
+if previous ~= ARGV[2] then
+  stale = redis.call("SMEMBERS", workerKey .. "-docs")
+  redis.call("DEL", workerKey .. "-docs")
+end
+redis.call("DEL", workerKey)
+redis.call("HSET", workerKey, unpack(ARGV, 4))
+redis.call("SADD", "workers", ARGV[1])
+if ARGV[3] ~= "" then redis.call("SET", workerKey .. "-group", ARGV[3]) end
+return {previous, stale}
+`;
+
+// Deregisters a worker, unless given an incarnation it is not registered as.
+// ARGV: worker id, "1" to check the incarnation, incarnation.
+// Returns nil on a mismatch, else {removed incarnation or "", docs}.
+const REMOVE_SCRIPT = `
+local id = ARGV[1]
+local workerKey = "worker-" .. id
+local inc = redis.call("HGET", workerKey, "incarnation")
+if ARGV[2] == "1" and inc ~= ARGV[3] then return nil end
+local group = redis.call("GET", workerKey .. "-group") or "default"
+redis.call("SREM", "workers-available", id)
+redis.call("SREM", "workers-available-" .. group, id)
+redis.call("ZREM", "workers-available-by-load-" .. group, id)
+local docs = redis.call("SMEMBERS", workerKey .. "-docs")
+redis.call("DEL", workerKey, workerKey .. "-docs", workerKey .. "-group", workerKey .. "-alive")
+redis.call("SREM", "workers", id)
+return {inc or "", docs}
+`;
+
+// Clears document hashes that still name the given incarnation.
+// KEYS: doc hashes. ARGV: worker id, incarnation or "".
 const FREE_SCRIPT = `
 local freed = 0
 for i = 1, #KEYS do
-  local info = redis.call("HGET", KEYS[i], "docWorker")
-  if info and cjson.decode(info).id == ARGV[1] then
-    redis.call("UNLINK", KEYS[i])
-    freed = freed + 1
+  local raw = redis.call("HGET", KEYS[i], "docWorker")
+  if raw then
+    local w = cjson.decode(raw)
+    if w.id == ARGV[1] and (w.incarnation or "") == ARGV[2] then
+      redis.call("UNLINK", KEYS[i])
+      freed = freed + 1
+    end
   end
 end
 return freed
@@ -253,10 +377,10 @@ class DummyDocWorkerMap implements IDocWorkerMap {
  *   worker-{workerId}-docs - a set of docs assigned to a worker, identified by docId
  *   worker-{workerId}-group - if set, marks the worker as serving a particular group
  *   worker-{workerId}-alive - the worker's word that it is running, expiring if it stops saying
- *   doc-${docId} - a hash containing (JSON serialized) DocStatus fields, other than docMD5.
+ *   doc-${docId} - a hash containing (JSON serialized) DocStatus fields, other than docMD5. It
+ *     holds only while worker-{id} exists with the same incarnation.
  *   doc-${docId}-checksum - the docs docMD5, or 'null' if docMD5 is null
  *   doc-${docId}-group - if set, marks the doc as to be served by workers in a given group
- *   workers-lock - a lock used when working with the list of workers
  *
  * Assignments of documents to workers can end abruptly at any time.  Clients
  * should be prepared to retry if a worker is not responding or denies that a document
@@ -283,47 +407,23 @@ export class DocWorkerMap implements IDocWorkerMap {
 
   public async addWorker(info: DocWorkerInfo): Promise<void> {
     log.info(`DocWorkerMap.addWorker ${info.id}`);
-    const lock = await this._redlock.lock("workers-lock", LOCK_TIMEOUT);
-    try {
-      // Make a worker-{workerId} key with contact info.
-      await this._client.hmsetAsync(`worker-${info.id}`, info);
-      // Add this worker to set of workers (but don't make it available for work yet).
-      await this._client.saddAsync("workers", info.id);
-
-      if (info.group) {
-        // Accept work only for a specific group.
-        // Do not accept work not associated with the specified group.
-        await this._client.setAsync(`worker-${info.id}-group`, info.group);
-      }
-    } finally {
-      await lock.unlock();
-    }
+    const fields = Object.entries(info).flatMap(([key, value]) => value === undefined ? [] : [key, String(value)]);
+    const [previous, stale] = await this._client.evalAsync(ADD_SCRIPT, 0,
+      info.id, info.incarnation ?? "", info.group ?? "", ...fields) as [string, string[]];
+    await this._freeDocs(info.id, previous, stale);
   }
 
   /**
-   * Removes the worker and frees its documents, returning how many were freed (possibly 0). Given
-   * an incarnation, removes nothing and returns null if the worker is not registered as it.
+   * Removes the worker, returning how many of its document assignments were cleared (possibly 0).
+   * Given an incarnation, removes nothing and returns null if the worker is not registered as it.
    */
   public async removeWorker(workerId: string, incarnation?: string): Promise<number | null> {
     log.info(`DocWorkerMap.removeWorker ${workerId}${incarnation === undefined ? "" : ` ${incarnation}`}`);
-    let assignments: string[] = [];
-    const lock = await this._redlock.lock("workers-lock", LOCK_TIMEOUT);
-    try {
-      if (incarnation !== undefined) {
-        const info = await this._client.hgetallAsync(`worker-${workerId}`);
-        if (info?.incarnation !== incarnation) { return null; }
-      }
-      assignments = await this._removeWorkerUnderLock(workerId);
-    } finally {
-      await lock.unlock();
-    }
-
-    let freed = 0;
-    for (let i = 0; i < assignments.length; i += UNLINK_BATCH) {
-      const keys = assignments.slice(i, i + UNLINK_BATCH).map(docId => `doc-${docId}`);
-      freed += await this._client.evalAsync(FREE_SCRIPT, keys.length, ...keys, workerId);
-    }
-    return freed;
+    const result = await this._client.evalAsync(REMOVE_SCRIPT, 0,
+      workerId, incarnation === undefined ? "0" : "1", incarnation ?? "") as [string, string[]] | null;
+    if (!result) { return null; }
+    const [removed, docs] = result;
+    return this._freeDocs(workerId, removed, docs);
   }
 
   public async getRegisteredWorkerCount(): Promise<number> {
@@ -464,8 +564,8 @@ export class DocWorkerMap implements IDocWorkerMap {
    * refused and need to retry.
    */
   public async getDocWorker(docId: string): Promise<DocStatus | null> {
-    const { doc } = await this._getDocAndChecksum(docId);
-    return doc;
+    const reply = await this._runAssignScript(docId, undefined, true);
+    return reply[0] === 1 ? this._docStatusFromReply(reply) : null;
   }
 
   /**
@@ -489,84 +589,42 @@ export class DocWorkerMap implements IDocWorkerMap {
   public async assignDocWorker(docId: string, workerId?: string): Promise<DocStatus> {
     log.info(`DocWorkerMap.assignDocWorker ${docId} ${String(workerId)}`);
     if (docId === "import") {
-      const lock = await this._redlock.lock(`workers-lock`, LOCK_TIMEOUT);
-      try {
-        const _workerId = await this._getAvailableWorkerId(DEFAULT_GROUP);
-        if (!_workerId) { throw new Error("no doc worker available"); }
-        const docWorker = await this._client.hgetallAsync(`worker-${_workerId}`) as DocWorkerInfo | null;
-        if (!docWorker) { throw new Error("no doc worker contact info available"); }
-        log.info(`DocWorkerMap.assignDocWorker ${docId} assigned to ${docWorker.id}`);
-        return {
-          docMD5: null,
-          docWorker,
-          isActive: false,
-        };
-      } finally {
-        await lock.unlock();
-      }
+      // Nothing is written, so nothing needs locking.
+      const _workerId = await this._getAvailableWorkerId(DEFAULT_GROUP);
+      if (!_workerId) { throw new Error("no doc worker available"); }
+      const docWorker = await this._client.hgetallAsync(`worker-${_workerId}`) as DocWorkerInfo | null;
+      if (!docWorker) { throw new Error("no doc worker contact info available"); }
+      log.info(`DocWorkerMap.assignDocWorker ${docId} assigned to ${docWorker.id}`);
+      return {
+        docMD5: null,
+        docWorker,
+        isActive: false,
+      };
     }
 
-    // Check if a DocWorker is already assigned; if so return result immediately
-    // without locking.
-    let docStatus = await this.getDocWorker(docId);
-    if (docStatus) {
-      log.info(`DocWorkerMap.assignDocWorker ${docId} already assigned to ${docStatus.docWorker.id}`);
-      return docStatus;
-    }
-
-    if (workerId && !await this._client.sismemberAsync("workers-available", workerId)) {
-      throw new Error(`worker ${workerId} not known or not available`);
-    }
-
-    // No assignment yet, so pick a worker and claim the document.
     for (let attempt = 0; attempt < ASSIGN_ATTEMPTS; attempt++) {
-      let candidateId = workerId;
-      if (!candidateId) {
-        // Check if document has a preferred worker group set.
-        const group = await this._client.getAsync(`doc-${docId}-group`) || DEFAULT_GROUP;
-
-        // Let's start off by assigning documents to available workers.
-        candidateId = await this._getAvailableWorkerId(group) || undefined;
-        if (!candidateId) {
-          // No workers available in the desired worker group.  Rather than refusing to
-          // open the document, we fall back on assigning a worker from any of the workers
-          // available, regardless of grouping.
-          // This limits the impact of operational misconfiguration (bad redis setup,
-          // or not starting enough workers).  It has the downside of potentially disguising
-          // problems, so we log a warning.
-          log.warn(`DocWorkerMap.assignDocWorker ${docId} found no workers for group ${group}`);
-          candidateId = await this._client.srandmemberAsync("workers-available") || undefined;
+      const reply = await this._runAssignScript(docId, workerId, false);
+      switch (reply[0]) {
+        case 1: {
+          const docStatus = this._docStatusFromReply(reply);
+          log.info(`DocWorkerMap.assignDocWorker ${docId} already assigned to ${docStatus.docWorker.id}`);
+          return docStatus;
         }
-        if (!candidateId) { throw new Error("no doc workers available"); }
-      }
-
-      // Look up how to contact the worker.
-      const docWorker = await this._client.hgetallAsync(`worker-${candidateId}`) as DocWorkerInfo | null;
-      if (!docWorker) {
-        if (workerId) { throw new Error("no doc worker contact info available"); }
-        continue;
-      }
-
-      const [status, storedChecksum] = await this._client.evalAsync(CLAIM_SCRIPT, 4,
-        `doc-${docId}`, `doc-${docId}-checksum`, `worker-${candidateId}-docs`, `worker-${candidateId}`,
-        JSON.stringify(docWorker), docId, Math.ceil(CHECKSUM_TTL_MSEC / 1000.0)) as [number, string];
-      const checksum = storedChecksum === "null" ? null : storedChecksum;
-
-      if (status === 1) {
-        log.info(`DocWorkerMap.assignDocWorker ${docId} assigned to ${docWorker.id}`);
-        return { docMD5: checksum, docWorker, isActive: true };
-      }
-
-      if (status === -1) {
-        if (workerId) { throw new Error(`worker ${workerId} not known or not available`); }
-        continue;
-      }
-
-      // Another caller claimed it first: report what they chose.
-      docStatus = await this.getDocWorker(docId);
-      if (docStatus) {
-        log.info(`DocWorkerMap.assignDocWorker ${docId} assigned concurrently to ${docStatus.docWorker.id}`);
-        return docStatus;
+        case 2: {
+          if (reply[4]) {
+            // A worker from any group was used, which softens misconfiguration but can hide it.
+            log.warn(`DocWorkerMap.assignDocWorker ${docId} found no workers for group ${reply[4]}`);
+          }
+          const docStatus = this._docStatusFromReply(reply);
+          log.info(`DocWorkerMap.assignDocWorker ${docId} assigned to ${docStatus.docWorker.id}`);
+          return docStatus;
+        }
+        case -1: throw new Error(`worker ${workerId} not known or not available`);
+        case -2: throw new Error("no doc workers available");
+        case -3:
+          // The script dropped a worker listed as available with no registration. Pick again.
+          if (workerId) { throw new Error("no doc worker contact info available"); }
+          continue;
       }
     }
     throw new Error(`could not assign a worker to ${docId}`);
@@ -683,26 +741,40 @@ export class DocWorkerMap implements IDocWorkerMap {
     return this._client;
   }
 
+  private async _runAssignScript(docId: string, workerId: string | undefined, readOnly: boolean) {
+    return await this._client.evalAsync(ASSIGN_SCRIPT, 3,
+      `doc-${docId}`, `doc-${docId}-checksum`, `doc-${docId}-group`,
+      docId, workerId ?? "",
+      isAffirmative(process.env.GRIST_EXPERIMENTAL_WORKER_ASSIGNMENT) ? "1" : "0",
+      Math.random(), Math.ceil(CHECKSUM_TTL_MSEC / 1000.0), readOnly ? "1" : "0",
+    ) as AssignReply;
+  }
+
+  private _docStatusFromReply(reply: AssignReply): DocStatus {
+    const [, docWorker, isActive, checksum] = reply;
+    return {
+      docWorker: JSON.parse(docWorker!),
+      isActive: JSON.parse(isActive!),
+      // Redis cannot store a null value, so it is kept as 'null', which matches no MD5.
+      docMD5: checksum === "null" ? null : checksum ?? null,
+    };
+  }
+
   /**
-   * Fetch the doc-<docId> hash and doc-<docId>-checksum key from redis.
-   * Return as a decoded DocStatus and a checksum.
+   * Clears document hashes that still name the given incarnation, returning how many. Their
+   * assignments have already lapsed, so a failure only leaves keys behind, and is not thrown.
    */
-  private async _getDocAndChecksum(docId: string): Promise<{
-    doc: DocStatus | null,
-    checksum: string | null,
-  }> {
-    // Fetch the various elements that go into making a DocStatus
-    const props = await this._client.multi()
-      .hgetall(`doc-${docId}`)
-      .get(`doc-${docId}-checksum`)
-      .execAsync() as [{ [key: string]: any } | null, string | null] | null;
-    // Fields are JSON encoded since redis cannot store them directly.
-    const doc = props?.[0] ? mapValues(props[0], val => JSON.parse(val)) as DocStatus : null;
-    // Redis cannot store a null value, so we encode it as 'null', which does
-    // not match any possible MD5.
-    const checksum = (props?.[1] === "null" ? null : props?.[1]) || null;
-    if (doc) { doc.docMD5 = checksum; }  // the checksum goes in the DocStatus too.
-    return { doc, checksum };
+  private async _freeDocs(workerId: string, incarnation: string, docIds: string[]): Promise<number> {
+    let freed = 0;
+    try {
+      for (let i = 0; i < docIds.length; i += UNLINK_BATCH) {
+        const keys = docIds.slice(i, i + UNLINK_BATCH).map(docId => `doc-${docId}`);
+        freed += await this._client.evalAsync(FREE_SCRIPT, keys.length, ...keys, workerId, incarnation);
+      }
+    } catch (err) {
+      log.warn(`DocWorkerMap: left ${docIds.length - freed} document hashes of ${workerId}: ${err}`);
+    }
+    return freed;
   }
 
   /**
@@ -731,49 +803,7 @@ export class DocWorkerMap implements IDocWorkerMap {
    */
   private async _getAvailableWorkerIdByLoad(group: string): Promise<string | null> {
     log.debug(`DocWorkerMap._getAvailableWorkerIdByLoad ${group}`);
-    const script = `
-      local workers = redis.call("ZRANGE", KEYS[1], 0, -1, "WITHSCORES")
-      if #workers == 0 then
-        return nil
-      end
-
-      -- Convert worker loads to weights
-      local worker_weights = {}
-      local worker_weights_sum = 0
-      for i = 2, #workers, 2 do
-        -- load is stored at even indexes (Lua tables start at index 1)
-        local load = tonumber(workers[i])
-        -- approximate weight by taking its complement
-        local weight = 1 - load
-        if weight < 0 then weight = 0 end
-        table.insert(worker_weights, weight)
-        worker_weights_sum = worker_weights_sum + weight
-      end
-
-      -- We pass in our own random number instead of using math.random(),
-      -- which seems to always use the same seed in Redis
-      local rand = tonumber(ARGV[1])
-
-      -- If all weights are 0, pick a worker randomly
-      if worker_weights_sum == 0 then
-        local count = #workers / 2
-        local idx = math.floor(rand * count) + 1
-        return workers[(idx - 1) * 2 + 1]
-      end
-
-      -- Otherwise, use weighted random selection
-      local target = rand * worker_weights_sum
-      local sum = 0
-      for i = 1, #workers, 2 do
-        local weight = worker_weights[(i + 1) / 2]
-        sum = sum + weight
-        if target <= sum then
-          return workers[i]
-        end
-      end
-
-      return nil
-    `;
+    const script = PICK_BY_LOAD_LUA + "return pickByLoad(KEYS[1], tonumber(ARGV[1]))";
     const keyCountAndValues = [1, `workers-available-by-load-${group}`];
     const args = [Math.random()];
     log.debug(`DocWorkerMap._getAvailableWorkerIdByLoad random value is ${args[0]}`);
@@ -782,32 +812,6 @@ export class DocWorkerMap implements IDocWorkerMap {
       ...keyCountAndValues,
       ...args,
     );
-  }
-
-  /**
-   * Removes the worker and frees its documents. The caller holds workers-lock.
-   */
-  private async _removeWorkerUnderLock(workerId: string): Promise<string[]> {
-    // Drop out of available set first.
-    await this._client.sremAsync("workers-available", workerId);
-    const group = await this._client.getAsync(`worker-${workerId}-group`) || DEFAULT_GROUP;
-    // TODO: remove `workers-available-${group}`.
-    await this._client.sremAsync(`workers-available-${group}`, workerId);
-    await this._client.zremAsync(`workers-available-by-load-${group}`, workerId);
-    // At this point, this worker should no longer be receiving new doc assignments, though
-    // clients may still be directed to the worker.
-
-    await this._client.delAsync(`worker-${workerId}`);
-    const assignments = await this._client.smembersAsync(`worker-${workerId}-docs`) || [];
-
-    // Now remove worker-{workerId}* keys.
-    await this._client.delAsync(`worker-${workerId}-docs`);
-    await this._client.delAsync(`worker-${workerId}-group`);
-
-    // Forget about this worker completely.
-    await this._client.sremAsync("workers", workerId);
-    await this._client.delAsync(`worker-${workerId}-alive`);
-    return assignments;
   }
 }
 
